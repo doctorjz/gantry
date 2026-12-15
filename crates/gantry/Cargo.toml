@@ -17,10 +17,10 @@ anyhow = "1.0.104"
 libc = "0.2.191"
 gantry-hap = { version = "0.1.9", path = "../hap" }
 gantry-protect = { version = "0.1.9", path = "../protect" }
-qrcode = { version = "0.14.1", default-features = false }
+qrcode = { version = "0.15.0", default-features = false }
 ratatui = "0.30.2"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.2.1"
 tracing = "0.1.44"
