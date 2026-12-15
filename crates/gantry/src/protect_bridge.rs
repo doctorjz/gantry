@@ -2153,6 +2153,8 @@ mod unlock_tests {
         let certificate: CertificateDer<'static> = cert.der().clone();
         let fingerprint = Fingerprint::of(&certificate);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+        // The same provider the client uses; see `connector` in tls.rs.
+        #[allow(deprecated)]
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()

@@ -115,6 +115,12 @@ impl ServerCertVerifier for PinVerifier {
 }
 
 fn connector(pin: Option<Fingerprint>) -> TlsConnector {
+    // rustls deprecated its ring provider in 0.23.48 for lacking post-quantum
+    // key exchange, not for any fault. The console is reached on the
+    // local network with its certificate pinned, and moving to another
+    // provider would swap the cryptography under that pin, so ring stays
+    // until that is decided on its own.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
