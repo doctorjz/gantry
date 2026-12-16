@@ -256,7 +256,9 @@ pub(crate) mod tests {
 
     #[test]
     fn the_username_token_digest_is_sha1_over_nonce_time_and_password() {
-        let (password, nonce, created) = (word(), [7u8, 0, 255, 16, 32, 64, 128, 1], "2003-07-16T01:24:32Z");
+        let (password, created) = (word(), "2003-07-16T01:24:32Z");
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).unwrap();
         let header = username_token("ad&min", &password, &nonce, created);
         let alone = header.replace("s:mustUnderstand", "mustUnderstand");
         let document = roxmltree::Document::parse(&alone).unwrap();

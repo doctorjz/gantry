@@ -442,9 +442,11 @@ mod tests {
         let odd = format!("{secret} &/{secret}");
         let report = format!("video rtsp://<camera>/live/{odd}\nname {}\nother {}", odd.replace(' ', "%20").replace('&', "%26").replace('/', "%2F"), odd.replace(' ', "%20").replace('&', "%26").replace('/', "%2f"));
         let scrubbed = scrub(&report, &odd);
-        assert!(!scrubbed.contains(&secret), "{scrubbed}");
+        // No message on failure: it would print what must not be printed.
+        assert!(!scrubbed.contains(&secret));
         assert_eq!(scrubbed.matches("<password>").count(), 3);
-        assert_eq!(scrub("nothing to hide", ""), "nothing to hide");
+        // With nothing typed there is nothing to look for.
+        assert_eq!(scrub("nothing to hide", &secret[..0]), "nothing to hide");
     }
 
     #[test]
