@@ -2,6 +2,9 @@
 //! one camera what it is and what it offers, without changing anything
 //! on it.
 //!
+//! The camera is spoken to over TLS, to a certificate the user has seen
+//! and named. Plain HTTP is used only when asked for in so many words.
+//!
 //! What it prints about one camera is meant to be pasted into an issue by
 //! someone who owns a camera the developers do not, so addresses and
 //! serial numbers are masked unless asked otherwise.
@@ -11,7 +14,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use gantry_onvif::{Camera, Error, Profile, EVENTS, MEDIA, MEDIA2};
+use gantry_onvif::{Camera, Error, Fingerprint, Profile, Transport, EVENTS, MEDIA, MEDIA2};
 
 use crate::tty;
 
@@ -22,13 +25,17 @@ pub struct Options<'a> {
     pub user: Option<&'a str>,
     /// Read the password from standard input rather than the terminal.
     pub stdin: bool,
+    /// The certificate the camera must present, as shown by a first run.
+    pub fingerprint: Option<&'a str>,
+    /// Speak plain HTTP to a camera that has no TLS to offer.
+    pub plain_http: bool,
     /// Where to save the camera's answers as they arrived.
     pub save: Option<&'a Path>,
     pub unmasked: bool,
 }
 
-/// Splits `host`, `host:port` or `[host]:port`; the port defaults to 80.
-fn host_and_port(address: &str) -> Result<(String, u16)> {
+/// Splits `host`, `host:port` or `[host]:port`; the port may be left out.
+fn host_and_port(address: &str) -> Result<(String, Option<u16>)> {
     let address = address.trim();
     if address.contains("://") || address.contains('/') {
         bail!("--address takes the camera's address alone, such as 192.0.2.10 or 192.0.2.10:8000");
@@ -39,7 +46,7 @@ fn host_and_port(address: &str) -> Result<(String, u16)> {
         Some((host, port)) => (host, Some(port)),
         None => (address, None),
     };
-    let port = port.map_or(Ok(80), |port| port.parse().with_context(|| format!("{port} is not a port")))?;
+    let port = port.map(|port| port.parse().with_context(|| format!("{port} is not a port"))).transpose()?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     if host.is_empty() {
         bail!("--address needs the camera's address");
@@ -224,7 +231,7 @@ async fn streams(camera: &mut Camera, namespace: &str, title: &str, host: &str, 
 
 /// Asks the camera everything and returns the report. A part that cannot
 /// be read is said to be so, and the rest is still asked for.
-async fn report(camera: &mut Camera, host: &str, unmasked: bool) -> Result<String> {
+async fn report(camera: &mut Camera, host: &str, secure: bool, unmasked: bool) -> Result<String> {
     let mut out = String::new();
     let _ = writeln!(out, "Gantry {} ONVIF check", env!("CARGO_PKG_VERSION"));
     if !unmasked {
@@ -237,6 +244,10 @@ async fn report(camera: &mut Camera, host: &str, unmasked: bool) -> Result<Strin
     let clock_line = match camera.time().await {
         Ok(_) => clock(camera.clock_offset()),
         Err(Error::Connect(error)) => bail!("could not reach the camera at {host}: {error}"),
+        Err(error @ Error::CertificateMismatch(_)) => bail!(
+            "{error}.\nNothing was sent to it. If the camera's certificate was replaced on purpose, \
+             run the check without --fingerprint to see the new one."
+        ),
         Err(error) => explain(&error),
     };
     let information = match camera.information().await {
@@ -256,6 +267,11 @@ async fn report(camera: &mut Camera, host: &str, unmasked: bool) -> Result<Strin
     let _ = writeln!(out, "Serial      {}", or_unknown(&serial));
     let _ = writeln!(out, "Clock       {clock_line}");
     let _ = writeln!(out, "Sign-in     {}", camera.sign_in().unwrap_or("none needed"));
+    let _ = writeln!(
+        out,
+        "Connection  {}",
+        if secure { "TLS, to the certificate named with --fingerprint" } else { "plain HTTP, because --plain-http was given" }
+    );
 
     let _ = writeln!(out, "\nServices");
     match camera.services().await {
@@ -361,22 +377,80 @@ async fn find() -> Result<()> {
     Ok(())
 }
 
+/// The first run against a camera: reads its certificate, sends it
+/// nothing, and says how to go on. Without a certificate to check there
+/// is no going on unless plain HTTP is asked for.
+async fn first_look(address: &str, host: &str, port: u16, user: &str) -> Result<()> {
+    let seen = tokio::time::timeout(Duration::from_secs(8), gantry_onvif::fetch_fingerprint(host, port)).await;
+    match seen {
+        Ok(Ok(fingerprint)) => {
+            println!("The camera at {host} presents a certificate with this fingerprint:\n");
+            println!("    {fingerprint}\n");
+            println!("Nothing was sent to the camera, and no password was asked for.");
+            println!("If that is your camera, run the check against that certificate:\n");
+            println!("    gantry onvif-check --address {address} --user {user} --fingerprint {fingerprint}");
+            Ok(())
+        }
+        failed => {
+            let why = match failed {
+                Ok(Err(error)) => error.to_string(),
+                _ => "no answer within 8 seconds".to_owned(),
+            };
+            bail!(
+                "the camera at {host} did not offer TLS on port {port} ({why}).\n\
+                 Nothing was sent to it.\n\n\
+                 Best: switch HTTPS on in the camera's network settings and run this again.\n\
+                 If its HTTPS is on another port, give it: --address {host}:PORT\n\n\
+                 If the camera has no HTTPS, the check can use plain HTTP, but only if you ask:\n\n    \
+                 gantry onvif-check --address {address} --user {user} --plain-http\n\n\
+                 The password is still never sent. What crosses the network is a digest of it,\n\
+                 which someone able to watch this network could capture and try to guess from.\n\
+                 Use a camera user made for this, with a password used nowhere else."
+            )
+        }
+    }
+}
+
 pub async fn run(options: Options<'_>) -> Result<()> {
     let Some(address) = options.address else {
-        if options.user.is_some() || options.save.is_some() {
+        if options.user.is_some() || options.save.is_some() || options.fingerprint.is_some() || options.plain_http {
             bail!("say which camera with --address");
         }
         return find().await;
     };
     let (host, port) = host_and_port(address)?;
     let Some(user) = options.user else { bail!("say which user on the camera with --user NAME") };
+    let (transport, port) = match (options.plain_http, options.fingerprint) {
+        (true, Some(_)) => bail!("--plain-http and --fingerprint cannot go together: a plain connection has no certificate"),
+        (true, None) => (Transport::Plain, port.unwrap_or(80)),
+        (false, Some(text)) => {
+            let pin: Fingerprint = text.parse().ok().context("--fingerprint is not a fingerprint as this command prints it")?;
+            (Transport::Tls(pin), port.unwrap_or(443))
+        }
+        (false, None) => return first_look(address, &host, port.unwrap_or(443), user).await,
+    };
+    // The certificate is checked before the password is even asked for,
+    // so a camera that is not the one named learns nothing.
+    if let Transport::Tls(pin) = transport {
+        let seen = tokio::time::timeout(Duration::from_secs(8), gantry_onvif::fetch_fingerprint(&host, port))
+            .await
+            .map_err(|_| anyhow::anyhow!("no answer from {host} on port {port} within 8 seconds"))?
+            .with_context(|| format!("connecting to {host} on port {port}"))?;
+        if seen != pin {
+            bail!(
+                "the camera at {host} presents a different certificate from the one named:\n\n    {seen}\n\n\
+                 Nothing was sent to it and no password was asked for.\n\
+                 If the camera's certificate was replaced on purpose, use that fingerprint."
+            );
+        }
+    }
     let password = if options.stdin {
         tty::read_stdin()?
     } else {
         tty::read_password(&format!("Password for {user} on the camera (it is not sent as it is): "))?
     };
-    let mut camera = Camera::new(&host, port, user, password.expose().to_owned());
-    let outcome = report(&mut camera, &host, options.unmasked).await;
+    let mut camera = Camera::new(transport, &host, port, user, password.expose().to_owned());
+    let outcome = report(&mut camera, &host, transport != Transport::Plain, options.unmasked).await;
     if let Ok(text) = &outcome {
         print!("{}", scrub(text, password.expose()));
     }
@@ -395,11 +469,11 @@ mod tests {
 
     #[test]
     fn the_address_is_a_host_and_perhaps_a_port() {
-        assert_eq!(host_and_port("192.0.2.10").unwrap(), ("192.0.2.10".to_owned(), 80));
-        assert_eq!(host_and_port(" camera.example:8000 ").unwrap(), ("camera.example".to_owned(), 8000));
-        assert_eq!(host_and_port("[2001:db8::10]:8080").unwrap(), ("2001:db8::10".to_owned(), 8080));
-        assert_eq!(host_and_port("[2001:db8::10]").unwrap(), ("2001:db8::10".to_owned(), 80));
-        assert_eq!(host_and_port("2001:db8::10").unwrap(), ("2001:db8::10".to_owned(), 80));
+        assert_eq!(host_and_port("192.0.2.10").unwrap(), ("192.0.2.10".to_owned(), None));
+        assert_eq!(host_and_port(" camera.example:8000 ").unwrap(), ("camera.example".to_owned(), Some(8000)));
+        assert_eq!(host_and_port("[2001:db8::10]:8080").unwrap(), ("2001:db8::10".to_owned(), Some(8080)));
+        assert_eq!(host_and_port("[2001:db8::10]").unwrap(), ("2001:db8::10".to_owned(), None));
+        assert_eq!(host_and_port("2001:db8::10").unwrap(), ("2001:db8::10".to_owned(), None));
         for wrong in ["http://192.0.2.10", "192.0.2.10/onvif", "192.0.2.10:port", "", ":80"] {
             assert!(host_and_port(wrong).is_err(), "{wrong}");
         }

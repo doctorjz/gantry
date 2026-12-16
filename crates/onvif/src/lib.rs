@@ -2,10 +2,13 @@
 //! is, where its video is and which events it reports. It never changes
 //! anything on the camera.
 //!
-//! ONVIF is spoken over plain HTTP on most cameras, with no certificate to
-//! check. So the password is only ever used to compute a digest, never
-//! sent, and requests only ever go to the address the caller gave: where a
-//! camera names another host for one of its services, the name is ignored.
+//! Where a camera offers ONVIF over TLS it is used, with the camera's
+//! certificate pinned as Gantry pins a UniFi console's, and a connection
+//! made that way is never left for a plain one. Many cameras only offer
+//! plain HTTP, with no certificate to check. Either way the password is
+//! only ever used to compute a digest, never sent, and requests only ever
+//! go to the address the caller gave: where a camera names another host
+//! for one of its services, the name is ignored.
 
 mod auth;
 mod camera;
@@ -14,7 +17,9 @@ mod http;
 mod time;
 mod xml;
 
-pub use camera::{Camera, Exchange, Information, Profile, Service, MEDIA, MEDIA2, EVENTS};
+pub use camera::{Camera, Exchange, Information, Profile, Service, EVENTS, MEDIA, MEDIA2};
+pub use gantry_protect::{fetch_fingerprint, BadFingerprint, Fingerprint};
+pub use http::Transport;
 pub use discovery::{discover, parse_matches, probe, Found};
 
 /// The path every ONVIF device answers its device service on.
@@ -34,7 +39,9 @@ pub enum Error {
     PasswordInTheClear,
     #[error("the camera wants a sign-in method this version does not know ({0})")]
     UnknownSignIn(String),
-    #[error("the camera names an https address for this service, which is not supported yet")]
+    #[error("the camera's certificate is not the one pinned ({0})")]
+    CertificateMismatch(String),
+    #[error("the camera names an https address for this service while being spoken to over plain HTTP")]
     Https,
     #[error("the camera answered {0}")]
     Status(u16),

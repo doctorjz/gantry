@@ -3,7 +3,7 @@
 use zeroize::Zeroizing;
 
 use crate::auth::{self, Challenge};
-use crate::http::{self, Reply};
+use crate::http::{self, Reply, Transport};
 use crate::{time, xml, Error, DEVICE_PATH};
 
 pub const MEDIA: &str = "http://www.onvif.org/ver10/media/wsdl";
@@ -71,6 +71,7 @@ struct Target {
 }
 
 pub struct Camera {
+    transport: Transport,
     host: String,
     port: u16,
     username: String,
@@ -86,11 +87,12 @@ pub struct Camera {
     exchanges: Vec<Exchange>,
 }
 
-/// Splits `http://host:port/path` into its parts.
-fn split(address: &str) -> Result<(String, u16, String), Error> {
-    let rest = match address.split_once("://") {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
-        Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => return Err(Error::Https),
+/// Splits `http://host:port/path` into whether it is https, the host, the
+/// port and the path.
+fn split(address: &str) -> Result<(bool, String, u16, String), Error> {
+    let (secure, rest) = match address.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (false, rest),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (true, rest),
         _ => return Err(Error::Protocol("a service address that is not a web address".to_owned())),
     };
     let (authority, path) = match rest.find('/') {
@@ -102,9 +104,9 @@ fn split(address: &str) -> Result<(String, u16, String), Error> {
         Some((host, port)) if !port.contains(']') => {
             (host, port.parse().map_err(|_| Error::Protocol("a service address with a bad port".to_owned()))?)
         }
-        _ => (authority, 80),
+        _ => (authority, if secure { 443 } else { 80 }),
     };
-    Ok((host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase(), port, path.to_owned()))
+    Ok((secure, host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase(), port, path.to_owned()))
 }
 
 /// What the camera says is wrong, if the answer is a refusal: whether it
@@ -126,8 +128,9 @@ fn fault(body: &str) -> Option<(bool, String)> {
 
 impl Camera {
     /// A camera at `host`, which is the only place requests will go.
-    pub fn new(host: &str, port: u16, username: &str, password: String) -> Self {
+    pub fn new(transport: Transport, host: &str, port: u16, username: &str, password: String) -> Self {
         Self {
+            transport,
             host: host.to_owned(),
             port,
             username: username.to_owned(),
@@ -208,7 +211,8 @@ impl Camera {
                 _ => None,
             };
             let Reply { status, challenges, body: answer } =
-                http::post(&self.host, self.port_or(port), path, action, authorization.as_deref(), self.envelope(body, signed)).await?;
+                http::post(self.transport, &self.host, self.port_or(port), path, action, authorization.as_deref(), self.envelope(body, signed))
+                    .await?;
             self.exchanges.push(Exchange { name: name.to_owned(), response: answer.clone() });
 
             let refusal = fault(&answer);
@@ -369,7 +373,16 @@ impl Camera {
 
     fn target(&self, namespace: &str, what: &'static str) -> Result<Target, Error> {
         let service = self.services.iter().find(|service| service.namespace == namespace).ok_or(Error::NoService(what))?;
-        let (host, port, path) = split(&service.address)?;
+        let (host, port, path) = match (split(&service.address)?, self.transport) {
+            // A plain conversation is not moved to a certificate nobody checked.
+            ((true, ..), Transport::Plain) => return Err(Error::Https),
+            ((false, host, port, path), Transport::Plain) => (host, port, path),
+            // Over TLS the camera is only ever spoken to on the port whose
+            // certificate was checked, so all that is taken from a
+            // service's address is its path: not its port, and not a
+            // plain-HTTP scheme, which would undo the point of TLS.
+            ((_, host, _, path), Transport::Tls(_)) => (host, 0, path),
+        };
         let same = host == self.host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
         Ok(Target { port, path, other_host: (!same).then_some(host) })
     }

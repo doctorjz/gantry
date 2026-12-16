@@ -782,16 +782,20 @@ version = "0.1.10"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "gantry-protect",
  "getrandom 0.4.4",
  "http-body-util",
  "hyper",
  "hyper-util",
  "md-5",
+ "rcgen",
  "roxmltree",
+ "rustls",
  "sha1",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 

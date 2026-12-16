@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::*;
@@ -263,19 +263,11 @@ impl StandIn {
     }
 }
 
-/// Starts the stand-in and returns a client pointed at it. The addresses
-/// the stand-in gives for its services name the port it listens on.
-async fn camera(mut stand_in: StandIn, password: Option<String>) -> (Camera, Arc<StandIn>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    stand_in.media = stand_in.media.replacen("/onvif/", &format!(":{port}/onvif/"), 1);
-    let stand_in = Arc::new(stand_in);
-    let serving = stand_in.clone();
-    tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let serving = serving.clone();
-            tokio::spawn(async move {
+/// Answers one request on a connection, plain or TLS.
+async fn serve(mut stream: impl AsyncRead + AsyncWrite + Unpin, serving: Arc<StandIn>) {
+    {
+        {
+            {
                 let mut read = Vec::new();
                 let (head, body) = loop {
                     let mut buffer = [0u8; 4096];
@@ -305,11 +297,66 @@ async fn camera(mut stand_in: StandIn, password: Option<String>) -> (Camera, Arc
                     response.push_str(&format!("WWW-Authenticate: {challenge}\r\n"));
                 }
                 stream.write_all(format!("{response}\r\n{answer}").as_bytes()).await.unwrap();
-            });
+                let _ = stream.shutdown().await;
+            }
+        }
+    }
+}
+
+/// Starts the stand-in and returns a client pointed at it. The addresses
+/// the stand-in gives for its services name the port it listens on.
+async fn camera(mut stand_in: StandIn, password: Option<String>) -> (Camera, Arc<StandIn>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    stand_in.media = stand_in.media.replacen("/onvif/", &format!(":{port}/onvif/"), 1);
+    let stand_in = Arc::new(stand_in);
+    let serving = stand_in.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(serve(stream, serving.clone()));
         }
     });
     let password = password.unwrap_or_else(|| stand_in.password.clone());
-    (Camera::new("127.0.0.1", port, "viewer", password), stand_in)
+    (Camera::new(Transport::Plain, "127.0.0.1", port, "viewer", password), stand_in)
+}
+
+/// The same stand-in behind TLS, with a certificate made for this run.
+/// Returns the client, the stand-in, its port and its certificate's
+/// fingerprint.
+async fn secure_camera(stand_in: StandIn) -> (Camera, Arc<StandIn>, u16, crate::Fingerprint) {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let certificate: CertificateDer<'static> = cert.der().clone();
+    let fingerprint = crate::Fingerprint::of(&certificate);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    // The same provider the client uses; see `connector` in the Protect crate's tls.rs.
+    #[allow(deprecated)]
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stand_in = Arc::new(stand_in);
+    let serving = stand_in.clone();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (acceptor, serving) = (acceptor.clone(), serving.clone());
+            tokio::spawn(async move {
+                // A client that turns away at the certificate never sends a request.
+                if let Ok(stream) = acceptor.accept(tcp).await {
+                    serve(stream, serving).await;
+                }
+            });
+        }
+    });
+    let camera = Camera::new(Transport::Tls(fingerprint), "127.0.0.1", port, "viewer", stand_in.password.clone());
+    (camera, stand_in, port, fingerprint)
 }
 
 fn never_sent(stand_in: &StandIn) {
@@ -494,7 +541,7 @@ async fn an_older_camera_is_asked_the_older_way() {
 }
 
 #[tokio::test]
-async fn a_secure_service_address_is_declined_for_now() {
+async fn a_plain_conversation_is_not_moved_to_an_unchecked_certificate() {
     let mut stand_in = StandIn::new(Wants::Digest);
     stand_in.media = "https://127.0.0.1/onvif/Media".to_owned();
     let (mut camera, _) = camera(stand_in, None).await;
@@ -507,18 +554,51 @@ async fn a_camera_that_is_not_there_is_said_to_be_unreachable() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let mut camera = Camera::new("127.0.0.1", port, "viewer", word());
+    let mut camera = Camera::new(Transport::Plain, "127.0.0.1", port, "viewer", word());
     assert!(matches!(camera.time().await, Err(Error::Connect(_))));
+}
+
+#[tokio::test]
+async fn over_tls_everything_stays_on_the_checked_connection() {
+    // The stand-in names plain-HTTP addresses on other ports and another
+    // host for its services, as cameras do. None of that is followed.
+    let mut stand_in = StandIn::new(Wants::Digest);
+    stand_in.media = "http://198.51.100.7:8080/onvif/Media".to_owned();
+    let (mut camera, stand_in, _, _) = secure_camera(stand_in).await;
+    camera.time().await.unwrap();
+    assert_eq!(camera.information().await.unwrap().model.as_deref(), Some("EX-2000"));
+    camera.services().await.unwrap();
+    assert_eq!(camera.other_host(MEDIA).as_deref(), Some("198.51.100.7"));
+    assert_eq!(camera.profiles(MEDIA).await.unwrap().len(), 1);
+    assert_eq!(camera.profiles(MEDIA2).await.unwrap().len(), 2);
+    assert_eq!(camera.topics().await.unwrap().len(), 3);
+    // Every one of those was answered by the stand-in, which only speaks TLS.
+    assert_eq!(stand_in.seen.lock().unwrap().len(), camera.exchanges().len());
+    never_sent(&stand_in);
+}
+
+#[tokio::test]
+async fn a_camera_with_another_certificate_is_told_nothing() {
+    let (_, stand_in, port, fingerprint) = secure_camera(StandIn::new(Wants::Digest)).await;
+    let (_, _, _, another) = secure_camera(StandIn::new(Wants::Digest)).await;
+    assert_ne!(fingerprint, another);
+    let mut camera = Camera::new(Transport::Tls(another), "127.0.0.1", port, "viewer", stand_in.password.clone());
+    assert!(matches!(camera.time().await, Err(Error::CertificateMismatch(_))));
+    assert!(matches!(camera.information().await, Err(Error::CertificateMismatch(_))));
+    // Not one request reached it, signed or not.
+    assert!(stand_in.seen.lock().unwrap().is_empty());
+    // The fingerprint read without sending anything is the one to pin.
+    assert_eq!(crate::fetch_fingerprint("127.0.0.1", port).await.unwrap(), fingerprint);
 }
 
 #[test]
 fn service_addresses_are_taken_apart() {
-    assert_eq!(split("http://192.0.2.10/onvif/Media").unwrap(), ("192.0.2.10".to_owned(), 80, "/onvif/Media".to_owned()));
-    assert_eq!(split("HTTP://Camera.Example:8000/a?b=c").unwrap(), ("camera.example".to_owned(), 8000, "/a?b=c".to_owned()));
-    assert_eq!(split("http://[2001:db8::10]/x").unwrap(), ("2001:db8::10".to_owned(), 80, "/x".to_owned()));
-    assert_eq!(split("http://[2001:db8::10]:8080").unwrap(), ("2001:db8::10".to_owned(), 8080, "/".to_owned()));
-    assert_eq!(split("http://someone@192.0.2.10/x").unwrap().0, "192.0.2.10");
-    assert!(matches!(split("https://192.0.2.10/x"), Err(Error::Https)));
+    assert_eq!(split("http://192.0.2.10/onvif/Media").unwrap(), (false, "192.0.2.10".to_owned(), 80, "/onvif/Media".to_owned()));
+    assert_eq!(split("HTTP://Camera.Example:8000/a?b=c").unwrap(), (false, "camera.example".to_owned(), 8000, "/a?b=c".to_owned()));
+    assert_eq!(split("http://[2001:db8::10]/x").unwrap(), (false, "2001:db8::10".to_owned(), 80, "/x".to_owned()));
+    assert_eq!(split("http://[2001:db8::10]:8080").unwrap(), (false, "2001:db8::10".to_owned(), 8080, "/".to_owned()));
+    assert_eq!(split("http://someone@192.0.2.10/x").unwrap().1, "192.0.2.10");
+    assert_eq!(split("HTTPS://192.0.2.10/x").unwrap(), (true, "192.0.2.10".to_owned(), 443, "/x".to_owned()));
     assert!(matches!(split("ftp://192.0.2.10/x"), Err(Error::Protocol(_))));
     assert!(matches!(split("http://192.0.2.10:port/x"), Err(Error::Protocol(_))));
 }
