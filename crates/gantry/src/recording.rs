@@ -605,11 +605,7 @@ fn ffmpeg_args(format: &SelectedRecording, audio: bool) -> Vec<String> {
         1 => "main",
         _ => "high",
     };
-    let level = match format.level {
-        0 => "3.1",
-        1 => "3.2",
-        _ => "4.0",
-    };
+    let level = crate::video::h264_level(format.level, format.width, format.height);
     let fps = format.fps.max(1);
     let bitrate = format!("{}k", format.bitrate_kbps.max(64));
     // Every piece must begin with a keyframe, so force one at each boundary.
@@ -632,8 +628,11 @@ fn ffmpeg_args(format: &SelectedRecording, audio: bool) -> Vec<String> {
         "1".into(),
         "-profile:v".into(),
         profile.into(),
-        "-level:v".into(),
-        level.into(),
+    ]);
+    if let Some(level) = level {
+        args.extend(fixed(&["-level:v", level]));
+    }
+    args.extend([
         "-b:v".into(),
         bitrate.clone(),
         "-maxrate".into(),

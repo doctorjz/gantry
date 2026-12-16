@@ -86,13 +86,15 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
 
 /// Resolutions offered to HomeKit for a camera whose best stream has the
 /// given size, keeping the camera's aspect ratio so nothing is stretched.
+/// The sizes above 1080p are the ones Apple's HomeKit Secure Video guide
+/// lists for 2K and 4K cameras.
 pub fn resolutions(max_width: u16, max_height: u16) -> Vec<(u16, u16, u8)> {
     // Width to height closer to 4:3 than to 16:9.
     let four_by_three = (max_width as u32) * 9 < (max_height as u32) * 14;
     let ladder: &[(u16, u16)] = if four_by_three {
-        &[(1600, 1200), (1440, 1080), (1280, 960), (1024, 768), (640, 480), (480, 360), (320, 240)]
+        &[(2880, 2160), (2048, 1536), (1600, 1200), (1440, 1080), (1280, 960), (1024, 768), (640, 480), (480, 360), (320, 240)]
     } else {
-        &[(1920, 1080), (1280, 720), (1024, 576), (640, 360), (480, 270), (320, 180)]
+        &[(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720), (1024, 576), (640, 360), (480, 270), (320, 180)]
     };
     let mut out: Vec<(u16, u16, u8)> =
         ladder.iter().filter(|(w, _)| *w <= max_width.max(320)).map(|(w, h)| (*w, *h, 30)).collect();
@@ -100,6 +102,36 @@ pub fn resolutions(max_width: u16, max_height: u16) -> Vec<(u16, u16, u8)> {
     let (w, h) = *ladder.last().expect("ladders are not empty");
     out.push((w, h, 15));
     out
+}
+
+/// The tallest picture offered for recordings. Recordings stay in H.264
+/// at up to 1080p, the most the recording interface used here is known to
+/// take; a hub asked for more would have every clip from every camera
+/// encoded at that size.
+const RECORDING_MAX_HEIGHT: u16 = 1200;
+
+/// The part of what is offered for live view that is also offered for
+/// recordings.
+pub fn recording_resolutions(offered: &[(u16, u16, u8)]) -> Vec<(u16, u16, u8)> {
+    offered.iter().copied().filter(|(_, height, _)| *height <= RECORDING_MAX_HEIGHT).collect()
+}
+
+/// The H.264 level to ask the encoder for, given the one HomeKit chose
+/// (0 is 3.1, 1 is 3.2, anything else 4.0). HomeKit has no name for a
+/// level above 4.0, which stops just past 1080p, and the encoder refuses
+/// to start when told to fit a larger picture into it. For those the
+/// encoder is left to pick the level the picture needs.
+pub(crate) fn h264_level(level: u8, width: u16, height: u16) -> Option<&'static str> {
+    // Level 4.0 allows 8192 blocks of 16 by 16 pixels in a frame.
+    let blocks = (width as u32).div_ceil(16) * (height as u32).div_ceil(16);
+    if blocks > 8192 {
+        return None;
+    }
+    Some(match level {
+        0 => "3.1",
+        1 => "3.2",
+        _ => "4.0",
+    })
 }
 
 /// Says why a camera may not be watched right now, or `None` if it may.
@@ -799,11 +831,7 @@ fn ffmpeg_args(
         1 => "main",
         _ => "high",
     };
-    let level = match video.level {
-        0 => "3.1",
-        1 => "3.2",
-        _ => "4.0",
-    };
+    let level = h264_level(video.level, video.width, video.height);
     let fps = video.fps.max(1);
     let bitrate = format!("{}k", video.max_bitrate_kbps.max(32));
     // Stay under common MTUs once SRTP's authentication tag is added.
@@ -835,8 +863,11 @@ fn ffmpeg_args(
         "1".into(),
         "-profile:v".into(),
         profile.into(),
-        "-level:v".into(),
-        level.into(),
+    ]);
+    if let Some(level) = level {
+        args.extend(fixed(&["-level:v", level]));
+    }
+    args.extend([
         "-b:v".into(),
         bitrate.clone(),
         "-maxrate".into(),
@@ -1023,6 +1054,61 @@ pub(crate) mod tests {
         assert!(doorbell.iter().all(|(w, h, _)| w * 3 == h * 4));
         // Never offers more than the camera has.
         assert_eq!(resolutions(1280, 720).first(), Some(&(1280, 720, 30)));
+    }
+
+    #[test]
+    fn offers_a_2k_or_4k_camera_its_own_size() {
+        assert_eq!(resolutions(3840, 2160)[..3], [(3840, 2160, 30), (2560, 1440, 30), (1920, 1080, 30)]);
+        // A camera between two steps gets the step below it.
+        assert_eq!(resolutions(2688, 1512).first(), Some(&(2560, 1440, 30)));
+        let tall = resolutions(2880, 2160);
+        assert_eq!(tall[..3], [(2880, 2160, 30), (2048, 1536, 30), (1600, 1200, 30)]);
+        assert!(tall.iter().all(|(w, h, _)| w * 3 == h * 4));
+    }
+
+    #[test]
+    fn recordings_are_offered_at_1080p_and_below() {
+        let wide = recording_resolutions(&resolutions(3840, 2160));
+        assert_eq!(wide.first(), Some(&(1920, 1080, 30)));
+        assert_eq!(wide, resolutions(1920, 1080));
+        assert_eq!(recording_resolutions(&resolutions(2880, 2160)), resolutions(1600, 1200));
+    }
+
+    #[test]
+    fn the_level_is_left_to_the_encoder_above_1080p() {
+        assert_eq!(h264_level(0, 1280, 720), Some("3.1"));
+        assert_eq!(h264_level(1, 1280, 960), Some("3.2"));
+        assert_eq!(h264_level(2, 1920, 1080), Some("4.0"));
+        assert_eq!(h264_level(2, 1600, 1200), Some("4.0"));
+        for (width, height) in [(2048, 1536), (2560, 1440), (2880, 2160), (3840, 2160)] {
+            assert_eq!(h264_level(2, width, height), None, "{width}x{height}");
+        }
+        let line = ffmpeg_args(&input_args(), &request("10.0.0.9", 50000), &video(3840, 2160), 1, None).join(" ");
+        assert!(line.contains("-profile:v main -b:v 299k"), "{line}");
+        assert!(!line.contains("-level:v"), "{line}");
+    }
+
+    /// The encoder refuses a 2K or 4K picture at the highest level HomeKit
+    /// can name, so check a real one starts and finishes at each size
+    /// offered above 1080p. Run on request, since starting large encoders
+    /// slows the tests beside it that measure time:
+    /// `cargo test -p gantry-home -- --ignored sizes_above_1080p`.
+    #[tokio::test]
+    #[ignore = "starts 2K and 4K encoders, which slows the timed tests"]
+    async fn real_ffmpeg_encodes_the_sizes_above_1080p() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            eprintln!("ffmpeg not installed; skipping");
+            return;
+        };
+        for (width, height) in [(2048, 1536), (2560, 1440), (2880, 2160), (3840, 2160)] {
+            let source = format!("testsrc2=size={width}x{height}:rate=30");
+            let input: Vec<String> = ["-f", "lavfi", "-t", "1", "-i", &source].iter().map(|s| s.to_string()).collect();
+            let args = ffmpeg_args(&input, &request("127.0.0.1", 50000), &video(width, height), 1, None);
+            let done = tokio::process::Command::new(&ffmpeg).args(&args).output().await.unwrap();
+            let said = String::from_utf8_lossy(&done.stderr);
+            assert!(done.status.success(), "{width}x{height}: {said}");
+            assert!(said.lines().any(|line| line.starts_with("frame=") && line != "frame=0"), "{width}x{height}: {said}");
+        }
     }
 
     #[test]

@@ -122,7 +122,7 @@ fn build(aid: u64, f: &Fake, name: &str) -> Accessory {
     if f.def.kind == Kind::Camera {
         let offered = video::resolutions(1920, 1080);
         video::add_stream_service(&mut accessory, 200, &offered);
-        recording::add_services(&mut accessory, 300, &offered, TRIGGER_MOTION, Some(100));
+        recording::add_services(&mut accessory, 300, &video::recording_resolutions(&offered), TRIGGER_MOTION, Some(100));
     }
     if let Some((percent, low)) = f.battery {
         accessory.add_service_at(

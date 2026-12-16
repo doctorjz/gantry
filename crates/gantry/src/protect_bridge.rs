@@ -675,8 +675,9 @@ fn build_accessory(aid: u64, def: &DeviceDef, with_video: bool) -> (Accessory, H
         handles.streams = iid::STREAMS.iter().map(|iid| video::add_stream_service(&mut accessory, *iid, &offered)).collect();
         let triggers = TRIGGER_MOTION | if f.doorbell { TRIGGER_DOORBELL } else { 0 };
         let motion_service = handles.motion.is_some().then_some(iid::MOTION);
+        let recorded = video::recording_resolutions(&offered);
         handles.recording =
-            Some(recording::add_services(&mut accessory, iid::RECORDING, &offered, triggers, motion_service));
+            Some(recording::add_services(&mut accessory, iid::RECORDING, &recorded, triggers, motion_service));
     }
     if f.battery {
         let ids = accessory.add_service_at(
