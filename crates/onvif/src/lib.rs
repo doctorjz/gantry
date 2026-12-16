@@ -28,6 +28,8 @@ pub enum Error {
     Timeout(u64),
     #[error("the camera rejected the username or password")]
     BadCredentials,
+    #[error("the camera signed this user in but does not let it ask for this")]
+    NotAllowed,
     #[error("the camera only offers sign-in that would send the password as it is; refusing")]
     PasswordInTheClear,
     #[error("the camera wants a sign-in method this version does not know ({0})")]

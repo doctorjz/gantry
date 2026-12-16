@@ -78,6 +78,9 @@ pub struct Camera {
     /// Seconds the camera's clock is ahead of this one.
     offset: i64,
     sign_in: SignIn,
+    /// Whether the camera has accepted a signed request. After that a
+    /// refusal is about what this user may ask, not about who it is.
+    proven: bool,
     count: u32,
     services: Vec<Service>,
     exchanges: Vec<Exchange>,
@@ -131,6 +134,7 @@ impl Camera {
             password: Zeroizing::new(password),
             offset: 0,
             sign_in: SignIn::Unknown,
+            proven: false,
             count: 0,
             services: Vec::new(),
             exchanges: Vec::new(),
@@ -144,6 +148,9 @@ impl Camera {
 
     /// Which sign-in the camera accepted, once it has accepted one.
     pub fn sign_in(&self) -> Option<&'static str> {
+        if !self.proven {
+            return None;
+        }
         match &self.sign_in {
             SignIn::Unknown => None,
             SignIn::Digest(challenge) => Some(match challenge.algorithm {
@@ -207,6 +214,9 @@ impl Camera {
             let refusal = fault(&answer);
             let about_sign_in = status == 401 || refusal.as_ref().is_some_and(|(sign_in, _)| *sign_in);
             if !about_sign_in {
+                // Any answer other than a refusal to sign in means the
+                // camera took the credentials, whatever else it says.
+                self.proven |= signed && !matches!(self.sign_in, SignIn::Unknown);
                 return match refusal {
                     Some((_, reason)) => Err(Error::Fault(reason)),
                     None if status == 200 => Ok(answer),
@@ -215,6 +225,26 @@ impl Camera {
             }
             if !signed {
                 return Err(Error::BadCredentials);
+            }
+            if self.proven {
+                // The sign-in worked a moment ago. The one thing worth a
+                // second request is a digest challenge that has expired;
+                // anything else is this user not being let in here, and
+                // trying again would only count as failed sign-ins, which
+                // cameras answer by locking the account.
+                let renewed = challenges.iter().map(|header| auth::offer(header)).find_map(|offer| match offer {
+                    auth::Offer::Digest(challenge) if challenge.stale => Some(challenge),
+                    _ => None,
+                });
+                match (renewed, &self.sign_in) {
+                    (Some(challenge), SignIn::Digest(_)) if !tried_digest => {
+                        tried_digest = true;
+                        self.count = 0;
+                        self.sign_in = SignIn::Digest(challenge);
+                        continue;
+                    }
+                    _ => return Err(Error::NotAllowed),
+                }
             }
             // Work out what to try next. A fresh challenge is always
             // answered once; after that the token is tried once, since

@@ -66,6 +66,7 @@ fn shown(address: &str, camera: &str, unmasked: bool) -> String {
     };
     // Credentials never belong in a report, masked or not.
     let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let path = &without_sign_in(path);
     if unmasked {
         return format!("{scheme}://{authority}{path}");
     }
@@ -76,6 +77,43 @@ fn shown(address: &str, camera: &str, unmasked: bool) -> String {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let name = if host.eq_ignore_ascii_case(camera) { "<camera>" } else { "<another-host>" };
     format!("{scheme}://{name}{port}{path}")
+}
+
+/// Query values whose names say they are a sign-in are blanked: some
+/// cameras put the username and password there, not before the host.
+fn without_sign_in(path: &str) -> String {
+    let Some((before, query)) = path.split_once('?') else { return path.to_owned() };
+    let telling = ["user", "usr", "login", "pass", "pwd", "auth", "token", "key", "secret"];
+    let pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, _)) if telling.iter().any(|word| name.to_ascii_lowercase().contains(word)) => format!("{name}=<removed>"),
+            _ => pair.to_owned(),
+        })
+        .collect();
+    format!("{before}?{}", pairs.join("&"))
+}
+
+/// The report with the password taken out wherever it might have ended
+/// up, written plainly or percent-encoded. Nothing the camera sends back
+/// should contain it, and this is what makes sure.
+fn scrub(report: &str, password: &str) -> String {
+    if password.is_empty() {
+        return report.to_owned();
+    }
+    let encoded = |upper: bool| -> String {
+        password
+            .bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => char::from(byte).to_string(),
+                other if upper => format!("%{other:02X}"),
+                other => format!("%{other:02x}"),
+            })
+            .collect()
+    };
+    [password.to_owned(), encoded(true), encoded(false)]
+        .iter()
+        .fold(report.to_owned(), |text, form| text.replace(form.as_str(), "<password>"))
 }
 
 fn clock(offset: i64) -> String {
@@ -131,6 +169,21 @@ fn of_interest(topics: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// The part of an answer that lists topics, as it arrived, cut short if
+/// it is very long.
+fn topic_set(answer: &str) -> String {
+    let (Some(start), Some(end)) = (answer.find("TopicSet"), answer.rfind("TopicSet")) else {
+        return "  (no topic list in the answer)".to_owned();
+    };
+    let start = answer[..start].rfind('<').unwrap_or(start);
+    let end = answer[end..].find('>').map_or(answer.len(), |at| end + at + 1);
+    let mut shown: String = answer[start..end].chars().take(20_000).collect();
+    if shown.len() < end - start {
+        shown.push_str("\n  (cut short)");
+    }
+    shown
+}
+
 fn explain(error: &Error) -> String {
     format!("could not be read: {error}")
 }
@@ -149,10 +202,22 @@ async fn streams(camera: &mut Camera, namespace: &str, title: &str, host: &str, 
     }
     for profile in &profiles {
         let _ = writeln!(out, "{}", stream_line(profile));
+        // A user the camera keeps out of this service is not asked again:
+        // cameras count refusals and lock the account after a few.
         let video = camera.stream_address(namespace, &profile.token).await;
+        let kept_out = matches!(video, Err(Error::NotAllowed));
         let _ = writeln!(out, "      video     {}", video.map_or_else(|error| explain(&error), |address| shown(&address, host, unmasked)));
+        if kept_out {
+            let _ = writeln!(out, "  (not asking this service anything more)");
+            break;
+        }
         let still = camera.snapshot_address(namespace, &profile.token).await;
+        let kept_out = matches!(still, Err(Error::NotAllowed));
         let _ = writeln!(out, "      snapshot  {}", still.map_or_else(|error| explain(&error), |address| shown(&address, host, unmasked)));
+        if kept_out {
+            let _ = writeln!(out, "  (not asking this service anything more)");
+            break;
+        }
     }
     profiles
 }
@@ -163,7 +228,7 @@ async fn report(camera: &mut Camera, host: &str, unmasked: bool) -> Result<Strin
     let mut out = String::new();
     let _ = writeln!(out, "Gantry {} ONVIF check", env!("CARGO_PKG_VERSION"));
     if !unmasked {
-        let _ = writeln!(out, "Addresses and the serial number are masked, so this can be shared as it is.");
+        let _ = writeln!(out, "Addresses and the serial number are masked. Stream names are the camera's own, so read it over before sharing.");
     }
     let _ = writeln!(out);
 
@@ -178,7 +243,8 @@ async fn report(camera: &mut Camera, host: &str, unmasked: bool) -> Result<Strin
         Ok(information) => information,
         Err(Error::BadCredentials) => bail!(
             "the camera rejected the username or password.\n\
-             On many cameras ONVIF has its own users, separate from the web page's, and is off until it is switched on."
+             On many cameras ONVIF has its own users, separate from the web page's, and is off until it is switched on.\n\
+             Check both before trying again: cameras lock an account after a few wrong passwords."
         ),
         Err(error) => return Err(error).context("asking the camera what it is"),
     };
@@ -222,6 +288,13 @@ async fn report(camera: &mut Camera, host: &str, unmasked: bool) -> Result<Strin
     let _ = writeln!(out, "\nEvents");
     if camera.offers(EVENTS) {
         match camera.topics().await {
+            Ok(topics) if topics.is_empty() => {
+                // Nothing recognised: show what the camera sent, which
+                // holds topic names only, so it can be read by eye.
+                let _ = writeln!(out, "  No topics were recognised. The camera's own list:");
+                let raw = camera.exchanges().last().map(|exchange| exchange.response.as_str()).unwrap_or_default();
+                let _ = writeln!(out, "{}", topic_set(raw));
+            }
             Ok(topics) => {
                 let interesting = of_interest(&topics);
                 let _ = writeln!(out, "  {} topics, {} that look like motion or a detection:", topics.len(), interesting.len());
@@ -303,11 +376,11 @@ pub async fn run(options: Options<'_>) -> Result<()> {
         tty::read_password(&format!("Password for {user} on the camera (it is not sent as it is): "))?
     };
     let mut camera = Camera::new(&host, port, user, password.expose().to_owned());
-    drop(password);
     let outcome = report(&mut camera, &host, options.unmasked).await;
     if let Ok(text) = &outcome {
-        print!("{text}");
+        print!("{}", scrub(text, password.expose()));
     }
+    drop(password);
     // What the camera did answer is worth keeping even when the check
     // could not finish.
     if let Some(directory) = options.save {
@@ -354,6 +427,31 @@ mod tests {
         let with_secret = format!("rtsp://viewer:{}@192.0.2.10:554/live", crate::test_random::word());
         assert_eq!(shown(&with_secret, camera, false), "rtsp://<camera>:554/live");
         assert_eq!(shown(&with_secret, camera, true), "rtsp://192.0.2.10:554/live");
+    }
+
+    #[test]
+    fn a_sign_in_inside_an_address_is_taken_out_wherever_it_sits() {
+        let secret = crate::test_random::word();
+        let address = format!("http://192.0.2.10/snap.cgi?channel=1&user=viewer&pwd={secret}&size=big");
+        assert_eq!(shown(&address, "192.0.2.10", false), "http://<camera>/snap.cgi?channel=1&user=<removed>&pwd=<removed>&size=big");
+        assert_eq!(shown(&address, "192.0.2.10", true), "http://192.0.2.10/snap.cgi?channel=1&user=<removed>&pwd=<removed>&size=big");
+        assert_eq!(without_sign_in("/a?profile=Profile_1&transportmode=unicast"), "/a?profile=Profile_1&transportmode=unicast");
+        assert_eq!(without_sign_in("/a"), "/a");
+
+        // Whatever else slips through, the password typed here is never printed.
+        let odd = format!("{secret} &/{secret}");
+        let report = format!("video rtsp://<camera>/live/{odd}\nname {}\nother {}", odd.replace(' ', "%20").replace('&', "%26").replace('/', "%2F"), odd.replace(' ', "%20").replace('&', "%26").replace('/', "%2f"));
+        let scrubbed = scrub(&report, &odd);
+        assert!(!scrubbed.contains(&secret), "{scrubbed}");
+        assert_eq!(scrubbed.matches("<password>").count(), 3);
+        assert_eq!(scrub("nothing to hide", ""), "nothing to hide");
+    }
+
+    #[test]
+    fn an_unrecognised_topic_list_is_shown_as_it_came() {
+        let answer = r#"<e:Body><tev:GetEventPropertiesResponse><wstop:TopicSet xmlns=""><odd:Thing/></wstop:TopicSet><x/></tev:GetEventPropertiesResponse></e:Body>"#;
+        assert_eq!(topic_set(answer), r#"<wstop:TopicSet xmlns=""><odd:Thing/></wstop:TopicSet>"#);
+        assert_eq!(topic_set("<a/>"), "  (no topic list in the answer)");
     }
 
     #[test]

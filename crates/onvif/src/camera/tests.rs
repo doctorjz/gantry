@@ -27,11 +27,14 @@ struct StandIn {
     /// What it says its media service's address is.
     media: String,
     knows_services: bool,
+    /// Refuses the media services to a user it has signed in.
+    guards_media: bool,
+    /// Calls its own challenge out of date once, at this request.
+    expires_at: Option<usize>,
+    nonce: String,
     /// Every request as it arrived, headers and all.
     seen: Mutex<Vec<String>>,
 }
-
-const NONCE: &str = "c3RhbmQtaW4";
 
 const NOT_AUTHORIZED: &str = concat!(
     "<env:Fault><env:Code><env:Value>env:Sender</env:Value><env:Subcode>",
@@ -102,13 +105,16 @@ impl StandIn {
             ahead: 0,
             media: "http://127.0.0.1/onvif/Media".into(),
             knows_services: true,
+            guards_media: false,
+            expires_at: None,
+            nonce: auth::random_hex::<8>(),
             seen: Mutex::new(Vec::new()),
         }
     }
 
     fn challenge(&self) -> String {
         let algorithm = if self.wants == Wants::Sha256 { ", algorithm=SHA-256" } else { "" };
-        format!(r#"Digest realm="stand-in", qop="auth", nonce="{NONCE}", opaque="o"{algorithm}"#)
+        format!(r#"Digest realm="stand-in", qop="auth", nonce="{}", opaque="o"{algorithm}"#, self.nonce)
     }
 
     fn digest_ok(&self, head: &str, path: &str) -> bool {
@@ -179,7 +185,12 @@ impl StandIn {
             Wants::Token | Wants::DigestInNameOnly => self.token_ok(body),
             Wants::Clear => false,
         };
-        if !allowed {
+        let expired = self.expires_at == Some(self.seen.lock().unwrap().len());
+        let guarded = self.guards_media && path.starts_with("/onvif/Media");
+        if allowed && expired {
+            return (401, vec![format!("{}, stale=true", self.challenge())], String::new());
+        }
+        if !allowed || guarded {
             return match self.wants {
                 Wants::Token => (400, vec![], envelope(NOT_AUTHORIZED)),
                 Wants::Clear => (401, vec![r#"Basic realm="stand-in""#.to_owned()], String::new()),
@@ -397,6 +408,56 @@ async fn a_wrong_password_is_said_to_be_wrong() {
         let (mut camera, _) = camera(StandIn::new(wants), Some(word())).await;
         assert!(matches!(camera.information().await, Err(Error::BadCredentials)));
         assert_eq!(camera.sign_in(), None);
+    }
+}
+
+#[tokio::test]
+async fn a_user_kept_out_of_one_service_is_not_signed_in_again_and_again() {
+    for wants in [Wants::Digest, Wants::Token] {
+        let mut stand_in = StandIn::new(wants);
+        stand_in.guards_media = true;
+        let (mut camera, stand_in) = camera(stand_in, None).await;
+        camera.time().await.unwrap();
+        camera.information().await.unwrap();
+        camera.services().await.unwrap();
+        let before = stand_in.seen.lock().unwrap().len();
+        // Each refused question costs exactly one request: nothing is retried,
+        // since every retry would count against the account.
+        assert!(matches!(camera.profiles(MEDIA).await, Err(Error::NotAllowed)));
+        assert!(matches!(camera.stream_address(MEDIA2, "Profile_1").await, Err(Error::NotAllowed)));
+        assert_eq!(stand_in.seen.lock().unwrap().len(), before + 2);
+        // And the sign-in that works is kept for what the user may ask.
+        assert!(camera.sign_in().is_some());
+        assert_eq!(camera.information().await.unwrap().model.as_deref(), Some("EX-2000"));
+        assert_eq!(stand_in.seen.lock().unwrap().len(), before + 3);
+    }
+}
+
+#[tokio::test]
+async fn an_expired_challenge_is_answered_afresh_once() {
+    let mut stand_in = StandIn::new(Wants::Digest);
+    // Requests: the time, the unsigned first try, the signed one, then this.
+    stand_in.expires_at = Some(4);
+    let (mut camera, stand_in) = camera(stand_in, None).await;
+    camera.time().await.unwrap();
+    camera.information().await.unwrap();
+    assert_eq!(camera.services().await.unwrap().len(), 4);
+    assert_eq!(stand_in.seen.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn a_wrong_password_costs_two_tries_at_most() {
+    for wants in [Wants::Digest, Wants::Token, Wants::DigestInNameOnly] {
+        let (mut camera, stand_in) = camera(StandIn::new(wants), Some(word())).await;
+        assert!(matches!(camera.information().await, Err(Error::BadCredentials)));
+        let signed = stand_in
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.to_ascii_lowercase().contains("authorization: digest") || request.contains("UsernameToken"))
+            .count();
+        assert!((1..=2).contains(&signed), "{signed} signed tries");
     }
 }
 
