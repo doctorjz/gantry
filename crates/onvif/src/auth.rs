@@ -4,10 +4,9 @@
 //! Sign-in that would send the password itself is never used.
 
 use base64::Engine;
-use md5::Md5;
 use sha1::{Digest, Sha1};
-use sha2::Sha256;
 
+use crate::digest_hash;
 use crate::xml::escape;
 
 const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -57,8 +56,8 @@ pub enum Algorithm {
 impl Algorithm {
     fn hash(self, text: &str) -> String {
         match self {
-            Self::Md5 => hex(&Md5::digest(text.as_bytes())),
-            Self::Sha256 => hex(&Sha256::digest(text.as_bytes())),
+            Self::Md5 => hex(&digest_hash::md5(text.as_bytes())),
+            Self::Sha256 => hex(&digest_hash::sha256(text.as_bytes())),
         }
     }
 

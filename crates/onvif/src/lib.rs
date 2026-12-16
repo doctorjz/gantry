@@ -12,6 +12,7 @@
 
 mod auth;
 mod camera;
+mod digest_hash;
 mod discovery;
 mod http;
 mod time;
