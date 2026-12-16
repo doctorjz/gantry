@@ -1401,7 +1401,7 @@ fn overview_lines(app: &App, s: &State, width: usize) -> (Vec<Line<'static>>, Ve
     // command now offers, and says nothing when asked for it.
     if older_than(&s.version, version_numbers(VERSION).unwrap_or_default()) {
         // Short lines: the pane is narrow on an 80-column screen.
-        for line in [&format!("Older than this command, v{VERSION}."), "Update it with:", "  gantry service install", "  gantry unlock"] {
+        for line in [&format!("Behind this command, v{VERSION}."), "Update it with:", "  gantry service install", "  gantry unlock"] {
             lines.push(field("", Span::styled(line.to_owned(), WARN)));
         }
     }
@@ -2328,7 +2328,7 @@ mod tests {
         // What an upgrade of the command alone leaves behind.
         let mut app = app_with(State { version: "0.1.3".into(), ..sample_state(true) });
         let screen = render_at(&mut app, 120, 50);
-        assert!(screen.contains(&format!("Older than this command, v{VERSION}.")), "{screen}");
+        assert!(screen.contains(&format!("Behind this command, v{VERSION}.")), "{screen}");
         assert!(screen.contains("  gantry service install") && screen.contains("  gantry unlock"), "{screen}");
         // It would ignore the request without a word, so the dashboard says why.
         app.handle(key(KeyCode::Char('R')));
@@ -2341,7 +2341,7 @@ mod tests {
         assert!(narrow.lines().last().unwrap().contains("Run gantry service install, then gantry unlock"), "{narrow}");
         app.notice = None;
         let narrow = render_at(&mut app, 80, 50);
-        for line in [&format!("Older than this command, v{VERSION}. "), "Update it with:", "  gantry service install ", "  gantry unlock "] {
+        for line in [&format!("Behind this command, v{VERSION}. "), "Update it with:", "  gantry service install ", "  gantry unlock "] {
             assert!(narrow.contains(line), "{line}\n{narrow}");
         }
 
@@ -2368,7 +2368,7 @@ mod tests {
         // The key is answered on screen, whatever the log is narrowed to.
         let screen = render_at(&mut app, 120, 50);
         assert!(screen.lines().last().unwrap().contains("Reading the devices in UniFi Protect again..."), "{screen}");
-        assert!(!screen.contains("Older than this command"), "{screen}");
+        assert!(!screen.contains("Behind this command"), "{screen}");
         // It stays until the service says what it found, and then shows that,
         // even with the log narrowed to one device.
         app.select(1);
