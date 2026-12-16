@@ -1,0 +1,393 @@
+//! `gantry onvif-check`: looks for ONVIF cameras on the network, or asks
+//! one camera what it is and what it offers, without changing anything
+//! on it.
+//!
+//! What it prints about one camera is meant to be pasted into an issue by
+//! someone who owns a camera the developers do not, so addresses and
+//! serial numbers are masked unless asked otherwise.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use gantry_onvif::{Camera, Error, Profile, EVENTS, MEDIA, MEDIA2};
+
+use crate::tty;
+
+pub struct Options<'a> {
+    /// The camera to ask, as `host` or `host:port`; none means look for
+    /// cameras instead.
+    pub address: Option<&'a str>,
+    pub user: Option<&'a str>,
+    /// Read the password from standard input rather than the terminal.
+    pub stdin: bool,
+    /// Where to save the camera's answers as they arrived.
+    pub save: Option<&'a Path>,
+    pub unmasked: bool,
+}
+
+/// Splits `host`, `host:port` or `[host]:port`; the port defaults to 80.
+fn host_and_port(address: &str) -> Result<(String, u16)> {
+    let address = address.trim();
+    if address.contains("://") || address.contains('/') {
+        bail!("--address takes the camera's address alone, such as 192.0.2.10 or 192.0.2.10:8000");
+    }
+    let (host, port) = match address.rsplit_once(':') {
+        // More than one colon and no brackets is a bare IPv6 address.
+        Some((host, _)) if host.contains(':') && !host.ends_with(']') => (address, None),
+        Some((host, port)) => (host, Some(port)),
+        None => (address, None),
+    };
+    let port = port.map_or(Ok(80), |port| port.parse().with_context(|| format!("{port} is not a port")))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        bail!("--address needs the camera's address");
+    }
+    Ok((host.to_owned(), port))
+}
+
+/// All but the last four characters replaced, so two reports can be told
+/// apart without giving the whole value away.
+fn tail(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let kept = characters.len().min(4).min(characters.len() / 2);
+    let hidden = characters.len() - kept;
+    format!("{}{}", "*".repeat(hidden), characters[hidden..].iter().collect::<String>())
+}
+
+/// An address from the camera with its host replaced and any username or
+/// password removed. `camera` is the host being spoken to.
+fn shown(address: &str, camera: &str, unmasked: bool) -> String {
+    let Some((scheme, rest)) = address.split_once("://") else { return "(not an address)".to_owned() };
+    let (authority, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    };
+    // Credentials never belong in a report, masked or not.
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    if unmasked {
+        return format!("{scheme}://{authority}{path}");
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (host, format!(":{port}")),
+        _ => (authority, String::new()),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let name = if host.eq_ignore_ascii_case(camera) { "<camera>" } else { "<another-host>" };
+    format!("{scheme}://{name}{port}{path}")
+}
+
+fn clock(offset: i64) -> String {
+    match offset {
+        -1..=1 => "matches this computer's".to_owned(),
+        ahead if ahead > 0 => format!("{ahead} s ahead of this computer's"),
+        behind => format!("{} s behind this computer's", -behind),
+    }
+}
+
+/// One line describing a stream.
+fn stream_line(profile: &Profile) -> String {
+    let mut line = format!("  {}", profile.token);
+    if let Some(name) = &profile.name {
+        let _ = write!(line, " ({name})");
+    }
+    let _ = write!(line, ": {}", profile.encoding.as_deref().unwrap_or("no video format given"));
+    if let (Some(width), Some(height)) = (profile.width, profile.height) {
+        let _ = write!(line, " {width}x{height}");
+    }
+    if let Some(rate) = &profile.frame_rate {
+        // Some cameras write 25 as 25.000000.
+        let rate = if rate.contains('.') { rate.trim_end_matches('0').trim_end_matches('.') } else { rate };
+        let _ = write!(line, ", {rate} fps");
+    }
+    if let Some(bitrate) = profile.bitrate {
+        let _ = write!(line, ", {bitrate} kbps");
+    }
+    let _ = write!(line, ", sound {}", profile.audio.as_deref().unwrap_or("none"));
+    let _ = write!(
+        line,
+        ", metadata track {}",
+        match (profile.metadata, profile.metadata_events) {
+            (true, true) => "with events",
+            (true, false) => "without events",
+            (false, _) => "none",
+        }
+    );
+    line
+}
+
+/// Topics that look like motion or a detection, which decide whether the
+/// camera can drive notifications and recording.
+fn of_interest(topics: &[String]) -> Vec<&str> {
+    let words = ["motion", "detect", "human", "people", "person", "vehicle", "face", "linecross", "intrusion", "doorbell", "digitalinput"];
+    topics
+        .iter()
+        .filter(|topic| {
+            let lowered = topic.to_ascii_lowercase();
+            words.iter().any(|word| lowered.contains(word))
+        })
+        .map(String::as_str)
+        .collect()
+}
+
+fn explain(error: &Error) -> String {
+    format!("could not be read: {error}")
+}
+
+async fn streams(camera: &mut Camera, namespace: &str, title: &str, host: &str, unmasked: bool, out: &mut String) -> Vec<Profile> {
+    let _ = writeln!(out, "\n{title}");
+    let profiles = match camera.profiles(namespace).await {
+        Ok(profiles) => profiles,
+        Err(error) => {
+            let _ = writeln!(out, "  {}", explain(&error));
+            return Vec::new();
+        }
+    };
+    if profiles.is_empty() {
+        let _ = writeln!(out, "  none");
+    }
+    for profile in &profiles {
+        let _ = writeln!(out, "{}", stream_line(profile));
+        let video = camera.stream_address(namespace, &profile.token).await;
+        let _ = writeln!(out, "      video     {}", video.map_or_else(|error| explain(&error), |address| shown(&address, host, unmasked)));
+        let still = camera.snapshot_address(namespace, &profile.token).await;
+        let _ = writeln!(out, "      snapshot  {}", still.map_or_else(|error| explain(&error), |address| shown(&address, host, unmasked)));
+    }
+    profiles
+}
+
+/// Asks the camera everything and returns the report. A part that cannot
+/// be read is said to be so, and the rest is still asked for.
+async fn report(camera: &mut Camera, host: &str, unmasked: bool) -> Result<String> {
+    let mut out = String::new();
+    let _ = writeln!(out, "Gantry {} ONVIF check", env!("CARGO_PKG_VERSION"));
+    if !unmasked {
+        let _ = writeln!(out, "Addresses and the serial number are masked, so this can be shared as it is.");
+    }
+    let _ = writeln!(out);
+
+    // The clock comes first: a camera whose time differs refuses a
+    // username token made with this computer's.
+    let clock_line = match camera.time().await {
+        Ok(_) => clock(camera.clock_offset()),
+        Err(Error::Connect(error)) => bail!("could not reach the camera at {host}: {error}"),
+        Err(error) => explain(&error),
+    };
+    let information = match camera.information().await {
+        Ok(information) => information,
+        Err(Error::BadCredentials) => bail!(
+            "the camera rejected the username or password.\n\
+             On many cameras ONVIF has its own users, separate from the web page's, and is off until it is switched on."
+        ),
+        Err(error) => return Err(error).context("asking the camera what it is"),
+    };
+    let or_unknown = |text: &Option<String>| text.clone().unwrap_or_else(|| "not given".to_owned());
+    let _ = writeln!(out, "Maker       {}", or_unknown(&information.manufacturer));
+    let _ = writeln!(out, "Model       {}", or_unknown(&information.model));
+    let _ = writeln!(out, "Firmware    {}", or_unknown(&information.firmware));
+    let serial = information.serial.as_deref().map(|serial| if unmasked { serial.to_owned() } else { tail(serial) });
+    let _ = writeln!(out, "Serial      {}", or_unknown(&serial));
+    let _ = writeln!(out, "Clock       {clock_line}");
+    let _ = writeln!(out, "Sign-in     {}", camera.sign_in().unwrap_or("none needed"));
+
+    let _ = writeln!(out, "\nServices");
+    match camera.services().await {
+        Ok(services) => {
+            for service in services {
+                let version = service.version.as_deref().map(|version| format!(" {version}")).unwrap_or_default();
+                let _ = writeln!(out, "  {}{version} at {}", service.namespace, shown(&service.address, host, unmasked));
+            }
+        }
+        Err(error) => {
+            let _ = writeln!(out, "  {}", explain(&error));
+        }
+    }
+
+    let older = if camera.offers(MEDIA) {
+        streams(camera, MEDIA, "Streams, as the older media service describes them", host, unmasked, &mut out).await
+    } else {
+        Vec::new()
+    };
+    let newer = if camera.offers(MEDIA2) {
+        streams(camera, MEDIA2, "Streams, as the newer media service describes them", host, unmasked, &mut out).await
+    } else {
+        let _ = writeln!(out, "\nNo newer media service, so H.265 streams cannot be told from H.264 ones here.");
+        Vec::new()
+    };
+    if older.is_empty() && newer.is_empty() && !camera.offers(MEDIA) && !camera.offers(MEDIA2) {
+        let _ = writeln!(out, "\nThe camera lists no media service.");
+    }
+
+    let _ = writeln!(out, "\nEvents");
+    if camera.offers(EVENTS) {
+        match camera.topics().await {
+            Ok(topics) => {
+                let interesting = of_interest(&topics);
+                let _ = writeln!(out, "  {} topics, {} that look like motion or a detection:", topics.len(), interesting.len());
+                for topic in &interesting {
+                    let _ = writeln!(out, "    {topic}");
+                }
+                let _ = writeln!(out, "  All topics:");
+                for topic in &topics {
+                    let _ = writeln!(out, "    {topic}");
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(out, "  {}", explain(&error));
+            }
+        }
+    } else {
+        let _ = writeln!(out, "  The camera lists no event service.");
+    }
+    Ok(out)
+}
+
+/// Writes each answer to its own file, as it arrived.
+fn save(camera: &Camera, directory: &Path) -> Result<()> {
+    crate::daemon::create_private_dir(directory)?;
+    for (number, exchange) in camera.exchanges().iter().enumerate() {
+        let name: String = exchange.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let path = directory.join(format!("{:02}-{name}.xml", number + 1));
+        std::fs::write(&path, &exchange.response).with_context(|| format!("writing {}", path.display()))?;
+    }
+    println!(
+        "\nThe camera's {} answers are in {}.\nThey are not masked: they hold its addresses and serial number, so read them before sharing.",
+        camera.exchanges().len(),
+        directory.display()
+    );
+    Ok(())
+}
+
+async fn find() -> Result<()> {
+    println!("Looking for ONVIF cameras on this network for a few seconds...\n");
+    let found = gantry_onvif::discover(Duration::from_secs(4)).await.context("sending the question to the network")?;
+    let cameras: Vec<_> = found.iter().filter(|(device, _)| device.is_onvif()).collect();
+    if cameras.is_empty() {
+        println!("None answered. That can mean:");
+        println!("  - ONVIF is switched off on the camera. Many cameras ship that way.");
+        println!("  - The camera is on another network, or discovery does not get through to it.");
+        println!("  - macOS has not allowed this terminal to reach the local network");
+        println!("    (System Settings, Privacy & Security, Local Network).");
+        println!("\nIf you know the camera's address, ask it directly:\n");
+        println!("    gantry onvif-check --address 192.0.2.10 --user NAME");
+        return Ok(());
+    }
+    println!("{:<40} {:<24} MODEL", "ADDRESS", "NAME");
+    for (device, from) in &cameras {
+        println!(
+            "{:<40} {:<24} {}",
+            from,
+            device.scope("name").unwrap_or_else(|| "-".to_owned()),
+            device.scope("hardware").unwrap_or_else(|| "-".to_owned())
+        );
+    }
+    println!("\nThese are addresses on your own network; there is no need to share this list.");
+    println!("To see what one offers, with the name of a user on the camera:\n");
+    println!("    gantry onvif-check --address {} --user NAME", cameras[0].1);
+    Ok(())
+}
+
+pub async fn run(options: Options<'_>) -> Result<()> {
+    let Some(address) = options.address else {
+        if options.user.is_some() || options.save.is_some() {
+            bail!("say which camera with --address");
+        }
+        return find().await;
+    };
+    let (host, port) = host_and_port(address)?;
+    let Some(user) = options.user else { bail!("say which user on the camera with --user NAME") };
+    let password = if options.stdin {
+        tty::read_stdin()?
+    } else {
+        tty::read_password(&format!("Password for {user} on the camera (it is not sent as it is): "))?
+    };
+    let mut camera = Camera::new(&host, port, user, password.expose().to_owned());
+    drop(password);
+    let outcome = report(&mut camera, &host, options.unmasked).await;
+    if let Ok(text) = &outcome {
+        print!("{text}");
+    }
+    // What the camera did answer is worth keeping even when the check
+    // could not finish.
+    if let Some(directory) = options.save {
+        save(&camera, directory)?;
+    }
+    outcome.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_address_is_a_host_and_perhaps_a_port() {
+        assert_eq!(host_and_port("192.0.2.10").unwrap(), ("192.0.2.10".to_owned(), 80));
+        assert_eq!(host_and_port(" camera.example:8000 ").unwrap(), ("camera.example".to_owned(), 8000));
+        assert_eq!(host_and_port("[2001:db8::10]:8080").unwrap(), ("2001:db8::10".to_owned(), 8080));
+        assert_eq!(host_and_port("[2001:db8::10]").unwrap(), ("2001:db8::10".to_owned(), 80));
+        assert_eq!(host_and_port("2001:db8::10").unwrap(), ("2001:db8::10".to_owned(), 80));
+        for wrong in ["http://192.0.2.10", "192.0.2.10/onvif", "192.0.2.10:port", "", ":80"] {
+            assert!(host_and_port(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn serial_numbers_show_only_their_end() {
+        assert_eq!(tail("EX2000ABCDEF0123"), "************0123");
+        assert_eq!(tail("12345"), "***45");
+        assert_eq!(tail("ab"), "*b");
+        assert_eq!(tail("a"), "*");
+        assert_eq!(tail(""), "");
+    }
+
+    #[test]
+    fn addresses_are_masked_and_never_carry_a_password() {
+        let camera = "192.0.2.10";
+        assert_eq!(shown("rtsp://192.0.2.10:554/Streaming/Channels/101?a=b", camera, false), "rtsp://<camera>:554/Streaming/Channels/101?a=b");
+        assert_eq!(shown("http://192.0.2.10/onvif/Media", camera, false), "http://<camera>/onvif/Media");
+        assert_eq!(shown("http://198.51.100.7:8000/onvif/Media", camera, false), "http://<another-host>:8000/onvif/Media");
+        assert_eq!(shown("http://[2001:db8::10]:8080/x", "2001:db8::10", false), "http://<camera>:8080/x");
+        assert_eq!(shown("http://192.0.2.10", camera, false), "http://<camera>");
+        assert_eq!(shown("nonsense", camera, false), "(not an address)");
+        // A camera that puts the sign-in into its stream address does not get it repeated.
+        let with_secret = format!("rtsp://viewer:{}@192.0.2.10:554/live", crate::test_random::word());
+        assert_eq!(shown(&with_secret, camera, false), "rtsp://<camera>:554/live");
+        assert_eq!(shown(&with_secret, camera, true), "rtsp://192.0.2.10:554/live");
+    }
+
+    #[test]
+    fn a_stream_is_described_on_one_line() {
+        let full = Profile {
+            token: "Profile_1".into(),
+            name: Some("mainStream".into()),
+            encoding: Some("H265".into()),
+            width: Some(2688),
+            height: Some(1520),
+            frame_rate: Some("25.000000".into()),
+            bitrate: Some(4096),
+            audio: Some("PCMU".into()),
+            metadata: true,
+            metadata_events: true,
+        };
+        assert_eq!(
+            stream_line(&full),
+            "  Profile_1 (mainStream): H265 2688x1520, 25 fps, 4096 kbps, sound PCMU, metadata track with events"
+        );
+        let bare = Profile { token: "p".into(), ..Profile::default() };
+        assert_eq!(stream_line(&bare), "  p: no video format given, sound none, metadata track none");
+        let thirty = Profile { frame_rate: Some("30".into()), metadata: true, ..bare };
+        assert!(stream_line(&thirty).contains(", 30 fps,") && stream_line(&thirty).ends_with("metadata track without events"));
+    }
+
+    #[test]
+    fn the_clock_and_the_topics_worth_noticing() {
+        assert_eq!(clock(0), "matches this computer's");
+        assert_eq!(clock(3600), "3600 s ahead of this computer's");
+        assert_eq!(clock(-7), "7 s behind this computer's");
+        let topics: Vec<String> = ["tns1:RuleEngine/CellMotionDetector/Motion", "tns1:Device/HardwareFailure/StorageFailure", "tns1:RuleEngine/FieldDetector/ObjectsInside"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(of_interest(&topics), ["tns1:RuleEngine/CellMotionDetector/Motion", "tns1:RuleEngine/FieldDetector/ObjectsInside"]);
+    }
+}
