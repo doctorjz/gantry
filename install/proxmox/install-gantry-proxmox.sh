@@ -94,12 +94,16 @@ fi
 # ----------------------------------------------------------------- template
 say "Finding the latest Debian template"
 pveam update >/dev/null || warn "could not refresh the template list; using what is known"
+# Templates are listed for every processor; take this host's (amd64, arm64).
+host_arch="$(dpkg --print-architecture)"
 template=""
 for release in 13 12; do
-  template="$(pveam available --section system | awk -v r="debian-$release-standard" '$2 ~ "^"r {print $2}' | sort -V | tail -1)"
+  template="$(pveam available --section system |
+    awk -v r="debian-$release-standard_" -v a="_$host_arch.tar" 'index($2, r) == 1 && index($2, a) {print $2}' |
+    sort -V | tail -1)"
   [ -n "$template" ] && break
 done
-[ -n "$template" ] || fail "no Debian 12 or 13 template is available"
+[ -n "$template" ] || fail "no Debian 12 or 13 template for $host_arch is available"
 if ! grep -q "$template" <<<"$(pveam list "$CT_TEMPLATE_STORAGE")"; then
   say "Downloading $template"
   pveam download "$CT_TEMPLATE_STORAGE" "$template" >/dev/null
@@ -116,7 +120,7 @@ pct create "$CTID" "$CT_TEMPLATE_STORAGE:vztmpl/$template" \
   --onboot 1 --ostype debian \
   --description "Gantry: UniFi Protect to Apple HomeKit (https://github.com/$REPO)" \
   --tags gantry >/dev/null
-pct start "$CTID"
+pct start "$CTID" || fail "container $CTID did not start. Remove it with: pct destroy $CTID"
 
 say "Waiting for the network"
 for _ in $(seq 1 60); do
