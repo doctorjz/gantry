@@ -612,26 +612,20 @@ fn ffmpeg_args(format: &SelectedRecording, audio: bool) -> Vec<String> {
     let seconds = format.fragment_ms.max(1000) as f64 / 1000.0;
     let fixed = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
+    let encoder = crate::encoders::h264();
     let mut args = fixed(&["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    args.extend(encoder.global_args());
     // Software decoding, as for live view: the hardware decoder drops the
     // opening keyframe.
     args.extend(fixed(&["-f", "mp4", "-i", "pipe:0"]));
     args.extend(fixed(&["-map", "0:v:0", "-sn", "-dn"]));
     args.extend([
         "-vf".into(),
-        crate::video::fit_filter(format.width, format.height),
+        format!("{}{}", crate::video::fit_filter(format.width, format.height), encoder.filter_suffix()),
         "-r".into(),
         fps.to_string(),
-        "-codec:v".into(),
-        "h264_videotoolbox".into(),
-        "-allow_sw".into(),
-        "1".into(),
-        "-profile:v".into(),
-        profile.into(),
     ]);
-    if let Some(level) = level {
-        args.extend(fixed(&["-level:v", level]));
-    }
+    args.extend(encoder.codec_args(profile, level, &bitrate, false));
     args.extend([
         "-b:v".into(),
         bitrate.clone(),
@@ -647,7 +641,7 @@ fn ffmpeg_args(format: &SelectedRecording, audio: bool) -> Vec<String> {
         ((fps as f64 * seconds).round() as u32).to_string(),
     ]);
     if audio {
-        args.extend(fixed(&["-map", "0:a:0?", "-codec:a", "aac_at"]));
+        args.extend(fixed(&["-map", "0:a:0?", "-codec:a", crate::encoders::aac_lc()]));
         args.extend([
             "-ar".into(),
             format.sample_rate_hz.to_string(),
@@ -745,16 +739,17 @@ mod tests {
             "-f mp4 -i pipe:0",
             "-vf scale=640:480:force_original_aspect_ratio=decrease",
             "setsar=1 -r 30",
-            "-codec:v h264_videotoolbox",
-            "-profile:v high -level:v 4.0 -b:v 800k",
+            &format!("-codec:v {}", crate::encoders::h264().name()),
+            "-profile:v high -level:v 4.0",
+            "-b:v 800k",
             "-force_key_frames expr:gte(t,n_forced*4) -g 120",
-            "-map 0:a:0? -codec:a aac_at -ar 48000 -ac 1 -b:a 24k",
+            &format!("-map 0:a:0? -codec:a {} -ar 48000 -ac 1 -b:a 24k", crate::encoders::aac_lc()),
             "-movflags frag_keyframe+empty_moov+default_base_moof+skip_sidx -f mp4 pipe:1",
         ] {
             assert!(line.contains(expected), "missing {expected:?} in {line}");
         }
         let silent = ffmpeg_args(&format(), false).join(" ");
-        assert!(silent.contains(" -an ") && !silent.contains("aac_at"), "{silent}");
+        assert!(silent.contains(" -an ") && !silent.contains("-codec:a"), "{silent}");
     }
 
     fn settings(active: bool, camera_on: bool) -> Settings {

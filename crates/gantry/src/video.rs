@@ -77,8 +77,13 @@ fn input_args() -> Vec<String> {
 
 /// Finds ffmpeg. A service started by launchd has a minimal `PATH`, so the
 /// usual install locations are checked explicitly.
+/// `GANTRY_FFMPEG` names another build, such as jellyfin-ffmpeg, which
+/// includes libfdk_aac.
 pub fn find_ffmpeg() -> Option<PathBuf> {
-    ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+    if let Some(chosen) = std::env::var_os("GANTRY_FFMPEG").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(chosen);
+    }
+    ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/lib/jellyfin-ffmpeg/ffmpeg"]
         .iter()
         .map(PathBuf::from)
         .find(|p| p.is_file())
@@ -645,10 +650,10 @@ async fn talk_back(
         if audio.codec != camera::OPUS {
             // Apple devices send AAC-ELD in a form ffmpeg's own decoder
             // does not handle; the system's decoder does.
-            args.extend(["-codec:a", "aac_at"]);
+            args.extend(["-codec:a", crate::encoders::aac_eld_decoder()]);
         }
         args.extend(["-f", "sdp", "-i", "pipe:0"]);
-        args.extend(["-map", "0:a:0", "-codec:a", "aac_at", "-ar", rate.as_str(), "-ac", "1", "-b:a", "32k"]);
+        args.extend(["-map", "0:a:0", "-codec:a", crate::encoders::aac_lc(), "-ar", rate.as_str(), "-ac", "1", "-b:a", "32k"]);
         args.extend(["-flush_packets", "1", "-f", "adts", "pipe:1"]);
         let mut child = tokio::process::Command::new(&ffmpeg)
             .args(args)
@@ -845,28 +850,18 @@ fn ffmpeg_args(
 
     // Progress is reported on the error stream every two seconds, where it
     // is counted instead of logged.
+    let encoder = crate::encoders::h264();
     let mut args = fixed(&["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-stats_period", "2"]);
+    args.extend(encoder.global_args());
     args.extend_from_slice(input);
     args.extend(fixed(&["-map", "0:v:0", "-an", "-sn", "-dn"]));
     args.extend([
         "-vf".into(),
-        fit_filter(video.width, video.height),
+        format!("{}{}", fit_filter(video.width, video.height), encoder.filter_suffix()),
         "-r".into(),
         fps.to_string(),
-        "-codec:v".into(),
-        "h264_videotoolbox".into(),
-        // Favour latency over compression, and fall back to software
-        // encoding rather than failing if the hardware encoder is busy.
-        "-realtime".into(),
-        "1".into(),
-        "-allow_sw".into(),
-        "1".into(),
-        "-profile:v".into(),
-        profile.into(),
     ]);
-    if let Some(level) = level {
-        args.extend(fixed(&["-level:v", level]));
-    }
+    args.extend(encoder.codec_args(profile, level, &bitrate, true));
     args.extend([
         "-b:v".into(),
         bitrate.clone(),
@@ -903,11 +898,10 @@ fn ffmpeg_args(
             args.extend(fixed(&["-codec:a", "libopus", "-application", "lowdelay", "-frame_duration"]));
             args.push(frame.to_string());
         } else {
-            // Apple's own encoder. Profile 38 is AAC-ELD, which this
-            // encoder does not accept by name. The global header is
-            // required for this format to be packed into RTP.
-            let encoder = ["-codec:a", "aac_at", "-profile:a", "38", "-aac_at_mode", "cvbr", "-flags", "+global_header"];
-            args.extend(fixed(&encoder));
+            // AAC-ELD. The global header is required for this format to
+            // be packed into RTP.
+            args.extend(fixed(crate::encoders::aac_eld_encoder()));
+            args.extend(fixed(&["-flags", "+global_header"]));
         }
         args.extend([
             "-ar".into(),
@@ -1084,7 +1078,7 @@ pub(crate) mod tests {
             assert_eq!(h264_level(2, width, height), None, "{width}x{height}");
         }
         let line = ffmpeg_args(&input_args(), &request("10.0.0.9", 50000), &video(3840, 2160), 1, None).join(" ");
-        assert!(line.contains("-profile:v main -b:v 299k"), "{line}");
+        assert!(line.contains("-profile:v main ") && line.contains("-b:v 299k"), "{line}");
         assert!(!line.contains("-level:v"), "{line}");
     }
 
@@ -1121,7 +1115,7 @@ pub(crate) mod tests {
             "-probesize 200000 -f mp4 -i pipe:0",
             "-vf scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1",
             "-r 30",
-            "-codec:v h264_videotoolbox",
+            &format!("-codec:v {}", crate::encoders::h264().name()),
             "-profile:v main",
             "-level:v 4.0",
             "-b:v 299k",
@@ -1150,7 +1144,7 @@ pub(crate) mod tests {
         assert!(video_part.contains("-map 0:v:0 -an"), "{video_part}");
         for expected in [
             "-map 0:a:0? -vn",
-            "-codec:a aac_at -profile:a 38",
+            &crate::encoders::aac_eld_encoder()[..4].join(" "),
             "-ar 16000 -ac 1 -b:a 24k",
             "-payload_type 110 -ssrc 777",
             "-srtp_out_suite AES_CM_128_HMAC_SHA1_80",
@@ -1176,14 +1170,19 @@ pub(crate) mod tests {
 
         fn open(&self, _width: u16) -> Option<mpsc::Receiver<Bytes>> {
             use tokio::io::AsyncReadExt;
-            let args = [
+            let mut args = vec![
                 "-hide_banner", "-loglevel", "error", "-nostdin", "-re",
                 "-f", "lavfi", "-i", "testsrc=size=640x480:rate=30",
                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-                "-codec:v", "h264_videotoolbox", "-g", "30", "-codec:a", "aac",
+                "-codec:v", crate::encoders::h264().name(), "-g", "30", "-codec:a", "aac",
                 "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "100000",
-                "-f", "mp4", "pipe:1",
             ];
+            if *crate::encoders::h264() == crate::encoders::H264::X264 {
+                // libx264's defaults buffer a second and a half and send too
+                // little for the probe to finish in time; a camera does neither.
+                args.extend(["-preset", "ultrafast", "-tune", "zerolatency"]);
+            }
+            args.extend(["-f", "mp4", "pipe:1"]);
             let mut child = tokio::process::Command::new(&self.0)
                 .args(args)
                 .stdin(Stdio::null())
@@ -1376,6 +1375,14 @@ pub(crate) mod tests {
         assert!(talk_sdp(&setup, &opus, 40000).contains("a=rtpmap:110 opus/16000/1\r\n"));
     }
 
+    fn has_encoder(ffmpeg: &Path, name: &str) -> bool {
+        std::process::Command::new(ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().any(|word| word == name))
+            .unwrap_or(false)
+    }
+
     /// Runs a real ffmpeg with a test pattern and tone and checks encrypted
     /// RTP actually arrives for both. Skipped where ffmpeg is not installed.
     #[tokio::test]
@@ -1384,6 +1391,12 @@ pub(crate) mod tests {
             eprintln!("ffmpeg not installed; skipping");
             return;
         };
+        // The controller here picks AAC-ELD, which off macOS only
+        // libfdk_aac encodes; most Linux builds of ffmpeg leave it out.
+        if !cfg!(target_os = "macos") && !has_encoder(&ffmpeg, "libfdk_aac") {
+            eprintln!("ffmpeg has no libfdk_aac for AAC-ELD; skipping");
+            return;
+        }
         let (db, ids) = camera(Arc::new(TestPattern(ffmpeg.clone())), &ffmpeg);
         let (receiver, audio_receiver) = receivers().await;
         let port = receiver.local_addr().unwrap().port();

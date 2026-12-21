@@ -1,0 +1,48 @@
+[Unit]
+Description=Gantry: UniFi Protect to Apple HomeKit bridge
+Documentation=https://github.com/ultradotdev/gantry
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=gantry
+Group=gantry
+ExecStart=/usr/local/lib/gantry/gantry daemon --detached --state-dir /var/lib/gantry
+Restart=on-failure
+RestartSec=5
+
+# Config, pairing state and logs. Created as /var/lib/gantry, mode 0700.
+StateDirectory=gantry
+StateDirectoryMode=0700
+
+# The Protect password. `gantry setup` keeps it in
+# /var/lib/gantry/protect-password (mode 600), which is read first. To hand
+# it over as a systemd credential instead, named protect-password, remove
+# that file and use one of these (the unit will not start if the file named
+# here is missing):
+#LoadCredential=protect-password:/etc/gantry/protect-password
+#LoadCredentialEncrypted=protect-password:/etc/gantry/protect-password.cred
+
+# Video encoder: libx264 (default), vaapi, nvenc or v4l2m2m.
+#Environment=GANTRY_H264_ENCODER=vaapi
+#Environment=GANTRY_VAAPI_DEVICE=/dev/dri/renderD128
+# Another ffmpeg build, for example one with libfdk_aac:
+#Environment=GANTRY_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg
+
+# For VAAPI, also add the gantry user to the render group:
+#SupplementaryGroups=render
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

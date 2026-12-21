@@ -10,6 +10,7 @@ mod config;
 mod control;
 mod daemon;
 mod demo;
+mod encoders;
 mod fmp4;
 mod keychain;
 mod launchd;
@@ -120,8 +121,18 @@ struct Args {
 }
 
 fn default_state_dir() -> Result<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        // The XDG data directory: $XDG_DATA_HOME, else ~/.local/share.
+        if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+            return Ok(PathBuf::from(data).join("gantry"));
+        }
+    }
     let home = std::env::var_os("HOME").context("HOME is not set; pass --state-dir")?;
-    Ok(PathBuf::from(home).join("Library/Application Support/gantry"))
+    if cfg!(target_os = "macos") {
+        Ok(PathBuf::from(home).join("Library/Application Support/gantry"))
+    } else {
+        Ok(PathBuf::from(home).join(".local/share/gantry"))
+    }
 }
 
 fn parse_args(input: impl IntoIterator<Item = String>) -> Result<Args> {

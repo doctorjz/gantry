@@ -268,10 +268,9 @@ async fn sign_in(console: &Console, ask: &mut dyn Prompter) -> Result<(Secret, b
 
 /// Offers to keep the password in the Keychain, where `gantry
 /// unlock` finds it.
-fn keep_password(username: &str, password: &Secret, ask: &mut dyn Prompter) -> Result<()> {
+fn keep_password(state_dir: &Path, username: &str, password: &Secret, ask: &mut dyn Prompter) -> Result<()> {
     if !cfg!(target_os = "macos") {
-        println!("There is no password store on this system yet, so `gantry unlock` will ask for the password.");
-        return Ok(());
+        return keep_password_in_file(state_dir, password, ask);
     }
     println!(
         "\nThe service asks for this password each time this Mac restarts. Gantry can keep it\n\
@@ -295,6 +294,37 @@ fn keep_password(username: &str, password: &Secret, ask: &mut dyn Prompter) -> R
             &keychain::store_command(keychain::PROTECT_SERVICE, username),
         ),
     }
+    Ok(())
+}
+
+/// Off macOS there is no Keychain. The daemon reads `protect-password` in
+/// the state directory first, if only this user can read it, so offer to
+/// keep the password there.
+fn keep_password_in_file(state_dir: &Path, password: &Secret, ask: &mut dyn Prompter) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = crate::secrets::protect_password_path(state_dir);
+    println!(
+        "\nThe service needs this password each time it starts. Gantry can keep it in\n\
+         {}, readable only by this user, so that it starts on its own.",
+        path.display()
+    );
+    if !ask.confirm("Keep it there?", true)? {
+        println!("`gantry unlock` will ask for it after each start instead.");
+        return Ok(());
+    }
+    let fresh = path.with_extension("new");
+    let _ = std::fs::remove_file(&fresh);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&fresh)
+        .with_context(|| format!("creating {}", fresh.display()))?;
+    file.write_all(password.expose().as_bytes())
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("writing {}", fresh.display()))?;
+    std::fs::rename(&fresh, &path).with_context(|| format!("moving {} into place", path.display()))?;
+    println!("{}", done(&format!("Kept in {}.", path.display())));
     Ok(())
 }
 
@@ -505,15 +535,27 @@ pub fn run(state_dir: &Path, user_agent: bool) -> Result<()> {
         println!("{}", done(&format!("Saved your settings in {}.", config::path(state_dir).display())));
     }
     if !from_keychain {
-        keep_password(&console.username, &password, ask)?;
+        keep_password(state_dir, &console.username, &password, ask)?;
     }
     if video::find_ffmpeg().is_none() {
-        println!("\nLive video and recording need ffmpeg, which was not found. With Homebrew: brew install ffmpeg");
+        if cfg!(target_os = "macos") {
+            println!("\nLive video and recording need ffmpeg, which was not found. With Homebrew: brew install ffmpeg");
+        } else {
+            println!("\nLive video and recording need ffmpeg, which was not found. On Debian: sudo apt install ffmpeg");
+        }
     }
 
     println!("\n{}\n", step(3, "Run as a service"));
     // A daemon started before the console was configured does not know of it.
     let stale = console.config.is_some() && client::state(state_dir).is_ok();
+    if !cfg!(target_os = "macos") {
+        println!(
+            "On Linux, systemd runs Gantry as the gantry service. install-gantry.sh installs\n\
+             it and starts it once setup is done; see deploy/linux/README.md to do it by\n\
+             hand. To run it in this terminal instead: gantry daemon --state-dir {}",
+            state_dir.display()
+        );
+    } else {
     println!(
         "As a service, Gantry starts whenever this Mac starts, with nobody logged in, and\n\
          is started again if it ever stops."
@@ -539,6 +581,7 @@ pub fn run(state_dir: &Path, user_agent: bool) -> Result<()> {
     } else {
         println!("To run it yourself: gantry daemon");
     }
+    }
 
     println!("\n{}\n", step(4, "Add it to Home"));
     match pairing_code(state_dir) {
@@ -560,6 +603,37 @@ pub fn run(state_dir: &Path, user_agent: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Says(bool);
+    impl Prompter for Says {
+        fn line(&mut self, _: &str, _: Option<&str>) -> Result<String> {
+            unreachable!()
+        }
+        fn confirm(&mut self, _: &str, _: bool) -> Result<bool> {
+            Ok(self.0)
+        }
+        fn secret(&mut self, _: &str) -> Result<Secret> {
+            unreachable!()
+        }
+        fn proceed(&mut self, _: &str) -> Result<bool> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn linux_setup_keeps_the_password_where_the_daemon_reads_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gantry-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = crate::secrets::protect_password_path(&dir);
+        keep_password_in_file(&dir, &Secret::new("hunter2".into()), &mut Says(false)).unwrap();
+        assert!(!path.exists(), "declined, so nothing is written");
+        keep_password_in_file(&dir, &Secret::new("hunter2".into()), &mut Says(true)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hunter2");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(crate::secrets::protect_password(&dir, "anyone").unwrap(), "hunter2");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn pasted_addresses_are_tidied_and_nonsense_refused() {

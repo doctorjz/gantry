@@ -77,9 +77,25 @@ pub fn at_start(state_dir: &Path, username: &str) -> Option<Secret> {
         if cfg!(target_os = "macos") {
             keychain::lookup(keychain::PROTECT_SERVICE, username, Some(KEYCHAIN_PATIENCE))
         } else {
-            Err(keychain::Failure::Missing("there is no Keychain on this system".into()))
+            systemd_credential()
         }
     })
+}
+
+/// A password handed over by systemd (`LoadCredential=` or
+/// `LoadCredentialEncrypted=` named `protect-password`), which stands in
+/// for the Keychain on Linux.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn systemd_credential() -> Result<Secret, keychain::Failure> {
+    let Some(dir) = std::env::var_os("CREDENTIALS_DIRECTORY") else {
+        return Err(keychain::Failure::Missing("no Keychain here, and no systemd credential was given".into()));
+    };
+    let path = std::path::Path::new(&dir).join(PROTECT_PASSWORD_FILE);
+    match read_private_file(&path) {
+        Ok(Some(text)) => Ok(Secret::new(text)),
+        Ok(None) => Err(keychain::Failure::Missing(format!("{} does not exist", path.display()))),
+        Err(e) => Err(keychain::Failure::Other(format!("{e:#}"))),
+    }
 }
 
 fn find_at_start(

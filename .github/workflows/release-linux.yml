@@ -1,0 +1,99 @@
+name: Linux release
+
+# Push a tag such as v0.1.11-linux.1 (or run this by hand with a tag name)
+# to build the Linux binaries and attach them to that tag's GitHub release,
+# which install/linux/install-gantry.sh then downloads.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and release, such as v0.1.11-linux.1"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  # The same Rust version as CI.
+  RUST_VERSION: "1.97.1"
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  test:
+    name: Lint and test (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.TAG }}
+      - name: Install Rust and ffmpeg
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy && rustup default "$RUST_VERSION"
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          # glibc 2.31, so the one binary runs on Debian 11, 12 and 13 and
+          # Ubuntu 20.04 and later.
+          - arch: linux-x64
+            target: x86_64-unknown-linux-gnu
+          - arch: linux-arm64
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.TAG }}
+      - name: Install Rust, Zig and cargo-zigbuild
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target ${{ matrix.target }} && rustup default "$RUST_VERSION"
+          pip install --user ziglang==0.17.1
+          cargo install --locked cargo-zigbuild@0.25.1
+      - name: Build
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }}.2.31
+      - name: Package
+        run: |
+          out="gantry-$TAG-${{ matrix.arch }}"
+          mkdir "$out"
+          cp target/${{ matrix.target }}/release/gantry "$out/"
+          cp deploy/linux/gantry.service deploy/linux/README.md LICENSE NOTICE "$out/"
+          tar -czf "$out.tar.gz" -C "$out" .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.arch }}
+          path: gantry-*.tar.gz
+
+  release:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          merge-multiple: true
+      - name: Checksums
+        run: sha256sum gantry-*.tar.gz > SHA256SUMS-linux && cat SHA256SUMS-linux
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --title "$TAG" --notes "Linux build. Install on Proxmox VE: see install/proxmox/install-gantry-proxmox.sh"
+          gh release upload "$TAG" gantry-*.tar.gz SHA256SUMS-linux --clobber
