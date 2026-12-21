@@ -61,7 +61,7 @@ if [ "${GANTRY_UNINSTALL:-0}" = 1 ]; then
 fi
 
 case "$REPO" in
-  doctorjz/*) fail "GANTRY_REPO is not set: edit REPO at the top of this script, or set GANTRY_REPO=owner/name" ;;
+  YOUR-GITHUB""-USER/*) fail "GANTRY_REPO is not set: edit REPO at the top of this script, or set GANTRY_REPO=owner/name" ;;
 esac
 
 case "$(uname -m)" in

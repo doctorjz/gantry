@@ -42,7 +42,7 @@ ask() {
 [ "$(id -u)" -eq 0 ] || fail "run this as root on the Proxmox host"
 command -v pct >/dev/null && command -v pveversion >/dev/null || fail "this must run on a Proxmox VE host"
 case "$REPO" in
-  doctorjz/*) fail "GANTRY_REPO is not set: edit REPO at the top of this script, or set GANTRY_REPO=owner/name" ;;
+  YOUR-GITHUB""-USER/*) fail "GANTRY_REPO is not set: edit REPO at the top of this script, or set GANTRY_REPO=owner/name" ;;
 esac
 
 cat <<'EOF'
